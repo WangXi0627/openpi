@@ -356,6 +356,58 @@ class LeRobotLiberoDataConfig(DataConfigFactory):
 
 
 @dataclasses.dataclass(frozen=True)
+class SO101Outputs(_transforms.DataTransformFn):
+    """Return the six recorded SO101 actuator targets, dropping model padding."""
+
+    def __call__(self, data: dict) -> dict:
+        return {"actions": data["actions"][..., :6]}
+
+
+@dataclasses.dataclass(frozen=True)
+class LeRobotSO101DataConfig(DataConfigFactory):
+    """Two-camera SO101 data, with five joint targets and one gripper target."""
+
+    delta_joint_actions: bool = True
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        repack = _transforms.Group(
+            inputs=[
+                _transforms.RepackTransform(
+                    {
+                        "observation/image": "observation.images.image",
+                        "observation/wrist_image": "observation.images.image2",
+                        "observation/state": "observation.state",
+                        "actions": "action",
+                        "prompt": "prompt",
+                    }
+                )
+            ]
+        )
+        # LIBERO's input adapter is robot-agnostic: it maps two images and
+        # state to OpenPI's canonical keys and masks the unused wrist view.
+        # Its output adapter is not suitable for SO101 (7 vs 6 dimensions).
+        data_transforms = _transforms.Group(
+            inputs=[libero_policy.LiberoInputs(model_type=model_config.model_type)],
+            outputs=[SO101Outputs()],
+        )
+        if self.delta_joint_actions:
+            joint_mask = _transforms.make_bool_mask(5, -1)
+            data_transforms = data_transforms.push(
+                inputs=[_transforms.DeltaActions(joint_mask)],
+                outputs=[_transforms.AbsoluteActions(joint_mask)],
+            )
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            repack_transforms=repack,
+            data_transforms=data_transforms,
+            model_transforms=ModelTransformFactory()(model_config),
+            action_sequence_keys=("action",),
+            prompt_from_task=True,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
 class RLDSDroidDataConfig(DataConfigFactory):
     """
     Config for training on DROID, using RLDS data format (for efficient training on larger datasets).
@@ -558,6 +610,49 @@ class TrainConfig:
 
 # Use `get_config` if you need to get a config by name in your code.
 _CONFIGS = [
+    # SO101: four tasks, 20 Hz, two cameras, single-GPU JAX LoRA fine-tuning.
+    TrainConfig(
+        name="pi05_so101_dualcam_lora",
+        project_name="so101_openpi",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_dim=32,
+            action_horizon=10,
+            discrete_state_input=True,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ),
+        data=LeRobotSO101DataConfig(
+            repo_id="local/so101_multitask_v1_train",
+            delta_joint_actions=True,
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "/data/Xixixi/VLA1/model_cache/openpi/openpi-assets/checkpoints/pi05_base/params"
+        ),
+        freeze_filter=pi0_config.Pi0Config(
+            pi05=True,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ).get_freeze_filter(),
+        ema_decay=None,
+        seed=7,
+        batch_size=8,
+        num_workers=0,
+        num_train_steps=20_000,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=500,
+            peak_lr=2.5e-5,
+            decay_steps=20_000,
+            decay_lr=2.5e-6,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        assets_base_dir="/data/Xixixi/SO101/assets",
+        checkpoint_base_dir="/data/Xixixi/SO101/checkpoints",
+        log_interval=50,
+        save_interval=1000,
+        keep_period=5000,
+        wandb_enabled=False,
+    ),
     #
     # Inference Aloha configs.
     #
